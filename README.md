@@ -19,20 +19,20 @@
 
 ---
 
-## 下载（测试版 v0.1.0-beta.3）
+## 下载（测试版 v0.1.0-beta.4）
 
 Windows 10/11 x64，**不需要装 Python 或 ffmpeg**（ffmpeg/x265 已打进包里）：
 
-- [video-to-camera-mov-v0.1.0-beta.3-win64.zip](../../releases/download/v0.1.0-beta.3/video-to-camera-mov-v0.1.0-beta.3-win64.zip)
+- [video-to-camera-mov-v0.1.0-beta.4-win64.zip](../../releases/download/v0.1.0-beta.4/video-to-camera-mov-v0.1.0-beta.4-win64.zip)
   —— **推荐**：解压得到「相机视频转换器」文件夹（约 400 MB），启动快、好排错
-- [video-to-camera-mov-v0.1.0-beta.3-onefile.exe](../../releases/download/v0.1.0-beta.3/video-to-camera-mov-v0.1.0-beta.3-onefile.exe)
+- [video-to-camera-mov-v0.1.0-beta.4-onefile.exe](../../releases/download/v0.1.0-beta.4/video-to-camera-mov-v0.1.0-beta.4-onefile.exe)
   —— 只有一个文件，第一次启动要解压临时目录，慢一些
 - `template-59.94-DSC_8955.MOV` / `template-29.97-DSC_8960.MOV`
   —— 两个相机模板单独也放了附件（zip 里本来就有），自己打包时放进 `templates\`
 
-发布页：<https://github.com/waiw18/video-to-camera-mov/releases/tag/v0.1.0-beta.3>
-发布说明：[docs/发布说明-v0.1.0-beta.3.md](docs/发布说明-v0.1.0-beta.3.md)
-测试指引：[docs/测试指引-v0.1.0-beta.3.md](docs/测试指引-v0.1.0-beta.3.md)（包内的 `测试指引.txt` 是同一份）
+发布页：<https://github.com/waiw18/video-to-camera-mov/releases/tag/v0.1.0-beta.4>
+发布说明：[docs/发布说明-v0.1.0-beta.4.md](docs/发布说明-v0.1.0-beta.4.md)
+测试指引：[docs/测试指引-v0.1.0-beta.4.md](docs/测试指引-v0.1.0-beta.4.md)（包内的 `测试指引.txt` 是同一份）
 
 > **码率**：15 Mbps 是推荐值；**5 Mbps 也真机验证可播**（2026-10-07，`DSC_8965`，43/43）。
 > 早先"8 Mbps 相机不认"的记录**已作废**——那次没留下产物或日志，原因未查清、后来也没复现过。
@@ -42,6 +42,9 @@ Windows 10/11 x64，**不需要装 Python 或 ffmpeg**（ffmpeg/x265 已打进�
 「开始转换」，跑完才出现「打开文件夹 / 拷到相机卡」。没有高级模式：真机锁定的项本来也不能改，
 模板 / 封面 / 分段折进「更多选项 ▾」，日志默认收起。一次可以排多个文件，逐个转换、逐个校验，
 每行显示「排队 → 转换 45% → 完成 · 43/43」，底部总进度按完成数算，全程可取消。
+「合并视频」页支持多选与「添加文件夹…」：配对**按实际流类型**判定（ffprobe 读一遍），不靠文件名猜后缀，
+所以 `-30064/-30232`、`-30080/-30280` 以及别的站点命名都能配；只有视频、只有音频、同组多视频都会给出明确提示。
+合并产物写在程序自己的临时目录（不污染源目录），转完立刻删除。
 输出帧率不用选：源是 30fps/29.97 自动按 29.97 输出，其余 59.94。
 请按测试指引走一遍，
 回传结果的方式也写在里面。包内还有一个 `自检.cmd`：把一段短视频拖到它上面，
@@ -227,7 +230,8 @@ python tools/copy-to-card.py --list
 - **[docs/MOV与MP4结构差异.md](docs/MOV与MP4结构差异.md)** —— 容器格式差异
 - **[docs/工作记录-2026-10-07-GUI30fps.md](docs/工作记录-2026-10-07-GUI30fps.md)** —— 30fps 进图形界面这轮的工作记录
 - **[docs/工作记录-2026-10-07-彻夜之歌6部转卡.md](docs/工作记录-2026-10-07-彻夜之歌6部转卡.md)** —— 23.976 源批量转卡、长片容器修复与「不夹紧」现象记录
-- **[docs/发布说明-v0.1.0-beta.3.md](docs/发布说明-v0.1.0-beta.3.md)** / **[docs/测试指引-v0.1.0-beta.3.md](docs/测试指引-v0.1.0-beta.3.md)** —— 这一版（界面重做 + 29.97 长片音频分块修复）的说明与一页纸测试指引
+- **[docs/发布说明-v0.1.0-beta.4.md](docs/发布说明-v0.1.0-beta.4.md)** / **[docs/测试指引-v0.1.0-beta.4.md](docs/测试指引-v0.1.0-beta.4.md)** —— 这一版（修好「合并视频」的配对）的说明与一页纸测试指引
+- **[docs/发布说明-v0.1.0-beta.3.md](docs/发布说明-v0.1.0-beta.3.md)** —— 上一版（界面重做 + 29.97 长片音频分块修复）
 - **[docs/交接文档.md](docs/交接文档.md)** —— 相机硬约束、非显然取舍、门禁与常见坑（接手先读这份）
 - **[docs/尼康ISO-BMFF子集-参考.md](docs/尼康ISO-BMFF子集-参考.md)** —— 从 Nikon 固件模拟器项目吸收的容器子集约束与证据纪律
 - **[docs/相机固件-调研与取舍.md](docs/相机固件-调研与取舍.md)** —— 相机固件逆向项目调研、哪些用得上、哪些不走

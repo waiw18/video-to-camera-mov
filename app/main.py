@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python
+#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """相机视频转换器：把普通视频批量转成 Nikon Z5II 能直接播放的 MOV。
 
@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -43,7 +44,7 @@ def default_outdir():
     return base / "相机转换输出"
 
 
-APP_VERSION = "v0.1.0-beta.3"
+APP_VERSION = "v0.1.0-beta.4"
 MAXW = 1010
 CANCEL_FLAG = WORK / "cancel.flag"
 
@@ -80,8 +81,15 @@ QUALITY = [
     ("高画质 · 40 Mbps", "40M", "medium", "更清楚，也更慢更大"),
 ]
 BUNDLED_TPLS = {"59.94": "DSC_8955.MOV", "29.97": "DSC_8960.MOV"}
-AUDIO_PAIRS = (("-30064", "-30232"), ("-30033", "-30216"))
 VIDEO_EXT = "*.mp4 *.mov *.mkv *.avi *.ts *.flv *.webm *.m4s"
+FRAG_EXT = {".m4s", ".ts", ".m4a", ".aac", ".mp3", ".flac", ".wav", ".mp4"}
+FRAG_FILETYPES = [("分片（m4s / ts / m4a / mp4）",
+                   "*.m4s *.M4S *.ts *.m4a *.aac *.mp3 *.flac *.wav *.mp4"),
+                  ("所有文件", "*.*")]
+TRAIL_ID = re.compile(r"^(?P<key>.+)-(?P<cid>\d{3,8})$")
+VIDEO_IDS = {"30064", "30033", "30080", "30077", "30066", "30102", "30112",
+             "30011", "30032"}
+AUDIO_IDS = {"30232", "30216", "30280", "30250", "30255", "30251", "30220"}
 
 
 def prep_env():
@@ -156,6 +164,124 @@ def src_fps(info):
         return 0.0
 
 
+def media_key(name):
+    """分片名的配对键：剥掉末尾一个纯数字段。
+
+    6599029_da3-1-30064.m4s -> ("6599029_da3-1", "30064")
+    """
+    stem = Path(name).stem
+    m = TRAIL_ID.match(stem)
+    return (m.group("key"), m.group("cid")) if m else (stem, "")
+
+
+def classify_by_id(name):
+    """读不出流时的兜底：按 DASH 的 codec id 判视频/音频。"""
+    cid = media_key(name)[1]
+    if cid in VIDEO_IDS:
+        return "video"
+    if cid in AUDIO_IDS:
+        return "audio"
+    return ""
+
+
+def probe_streams(src):
+    """实际读一遍流的类型；读不出返回空集（交给名字兜底）。"""
+    try:
+        r = subprocess.run(
+            [ffbin("ffprobe"), "-v", "error", "-show_entries",
+             "stream=codec_type", "-of", "csv=p=0", str(src)],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+    except Exception:
+        return set()
+    kinds = {ln.strip().lower() for ln in (r.stdout or "").splitlines()}
+    return {k for k in kinds if k in ("video", "audio")}
+
+
+def merge_pair(video, audio, dst, ffmpeg):
+    """无损合并音视频，并校验合并结果两条流都在。返回 (ok, 错误说明)。"""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(video), "-i", str(audio),
+           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+           "-movflags", "+faststart", str(dst)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=3600)
+    except Exception as e:
+        return False, f"合并超时/异常：{e}"
+    err = (r.stderr or b"").decode("utf-8", "replace").strip()
+    if r.returncode or not dst.exists() or dst.stat().st_size == 0:
+        return False, f"合并失败（rc={r.returncode}）：{err[-400:] or '没有输出'}"
+    got = probe_streams(dst)
+    if got != {"video", "audio"}:
+        return False, f"合并后流不全（读到 {sorted(got) or '无'}）：{err[-300:]}"
+    return True, ""
+
+
+def pair_media(paths):
+    """把一堆分片分成可转换的条目。
+
+    角色按 **实际流类型** 判定（不看名字）；同目录、同 key（去掉末尾一个
+    -数字 段）的为一组。返回 (entries, warnings)，
+    entry = {"src", "audio", "merge", "label"}。
+    """
+    warns, entries = [], []
+    groups = {}
+    for raw in paths:
+        p = Path(raw)
+        if not p.is_file():
+            warns.append(f"[合并] 跳过（不是文件）：{p.name}")
+            continue
+        key, _cid = media_key(p.name)
+        groups.setdefault((str(p.parent).lower(), key), []).append(p)
+
+    for (_dir, key), files in sorted(groups.items(), key=lambda kv: kv[0][1]):
+        files.sort(key=lambda p: p.name)
+        both, videos, audios, unknown = [], [], [], []
+        for f in files:
+            st = probe_streams(f)
+            if not st:
+                kind = classify_by_id(f.name)
+                if kind:
+                    st = {kind}
+            if st >= {"video", "audio"}:
+                both.append(f)
+            elif "video" in st:
+                videos.append(f)
+            elif "audio" in st:
+                audios.append(f)
+            else:
+                unknown.append(f)
+
+        if both:                      # 整片（音视频都在一个文件里）
+            for f in both:
+                entries.append({"src": f, "audio": None, "merge": False,
+                                "label": f"{f.name}  （自带音频）"})
+            if len(files) > len(both):
+                warns.append(f"[合并] {key}：整片已含音视频，其余分片忽略")
+            continue
+        if videos:
+            video = videos[0]
+            audio = audios[0] if audios else None
+            if len(videos) > 1:
+                warns.append(f"[合并] {key}：有 {len(videos)} 个视频分片，取 "
+                             f"{video.name}")
+            if audio:
+                entries.append({"src": video, "audio": audio, "merge": True,
+                                "label": f"{video.name}  +音频"})
+            else:
+                entries.append({"src": video, "audio": None, "merge": False,
+                                "label": f"{video.name}  （无音频）"})
+                warns.append(f"[合并] {key}：只找到视频，没有音频分片（"
+                             + "、".join(f.name for f in files) + "）")
+            continue
+        for f in audios:
+            warns.append(f"[合并] {key}：只有音频，跳过 {f.name}")
+        for f in unknown:
+            warns.append(f"[合并] 识别不出流，跳过 {f.name}")
+    return entries, warns
+
+
 def grab_frame(src, secs, png, width=160):
     cmd = [ffbin("ffmpeg"), "-y", "-v", "error"]
     if secs:
@@ -203,7 +329,9 @@ class App:
         self.cancel_asked = False
         self.state = "idle"
         self.items = []
+        self.queue = []
         self.qi = 0
+        self.fail = 0
         self.cur_item = None
         self.enc_pct = None
         self.t_start = 0.0
@@ -333,6 +461,10 @@ class App:
                                  bg=LINE2, fg=INK, relief="flat", bd=0, font=F_SMALL,
                                  padx=12, pady=5, cursor="hand2")
         self.btn_add.pack(side="left")
+        self.btn_folder = tk.Button(bar, text="添加文件夹…",
+                                    command=self.add_fragments_folder,
+                                    bg=LINE2, fg=INK, relief="flat", bd=0,
+                                    font=F_SMALL, padx=12, pady=5, cursor="hand2")
         for text, cb in (("移除", self.remove_sel), ("清空", self.clear_all)):
             tk.Button(bar, text=text, command=cb, bg=CARD, fg=INK2, relief="flat",
                       bd=0, font=F_SMALL, cursor="hand2").pack(side="left", padx=(10, 0))
@@ -495,7 +627,12 @@ class App:
             b.configure(bg=ACCENT_SOFT if on else CARD,
                         fg=ACCENT if on else INK3,
                         activebackground=ACCENT_SOFT)
-        self.btn_add.configure(text="添加视频…" if key == "pick" else "添加分片…")
+        merging = key == "merge"
+        self.btn_add.configure(text="添加分片…" if merging else "添加视频…")
+        if merging:
+            self.btn_folder.pack(side="left", padx=(8, 0), after=self.btn_add)
+        else:
+            self.btn_folder.pack_forget()
 
     def next_name(self):
         d = self.out_dir()
@@ -519,46 +656,66 @@ class App:
                     pass
         self.seq = best
 
-    def add_paths(self, paths, audio=None):
-        if not paths:
+    def add_items(self, entries):
+        """entries: [{"src": Path, "audio": Path|None, "merge": bool, "label": str}]"""
+        if not entries:
             return
         if not self.seq:
             self.scan_seq()
-        for p in paths:
-            p = Path(p)
-            item = {"src": p, "audio": audio, "out": self.next_name(),
-                    "iid": None, "status": "排队", "kind": "video"}
+        for e in entries:
+            src = Path(e["src"])
+            item = {"src": src, "audio": e.get("audio"),
+                    "merge": bool(e.get("audio")) or bool(e.get("merge")),
+                    "out": self.next_name(), "iid": None, "status": "排队",
+                    "label": e.get("label") or src.name}
             self.items.append(item)
             item["iid"] = self.tv.insert(
-                "", "end", values=(p.name, item["out"], "排队"), tags=("",))
+                "", "end", values=(item["label"], item["out"], "排队"),
+                tags=("",))
         self.refresh_list()
-        self.log_write(f"加入 {len(paths)} 个文件")
+        self.log_write(f"加入 {len(entries)} 个任务")
+
+    def add_paths(self, paths, audio=None):
+        """单选路径（自检/冒烟用）：不带配对信息。"""
+        self.add_items([{"src": Path(p), "audio": audio} for p in paths or []])
+
+    def add_fragments(self, paths):
+        """分片入口：按实际流类型配对（不看名字后缀）。"""
+        entries, warns = pair_media(paths)
+        for w in warns:
+            self.log_write(w, "warn")
+        for e in entries:
+            if e["audio"]:
+                self.log_write(f"配对：{e['src'].name} + {e['audio'].name}")
+        if not entries:
+            self.log_write("[合并] 没有可用的视频分片，什么也没加", "bad")
+            return
+        self.add_items(entries)
 
     def add_files(self):
         if self.mode == "pick":
             paths = filedialog.askopenfilenames(
-                title="选择视频", filetypes=[("视频", VIDEO_EXT),
-                                            ("所有文件", "*.*")])
-            self.add_paths(paths)
+                title="选择视频（可多选）",
+                filetypes=[("视频", VIDEO_EXT), ("所有文件", "*.*")])
+            self.add_items([{"src": Path(p)} for p in paths or []])
         else:
-            p = filedialog.askopenfilename(
-                title="选择视频分片（音频会自动配对）",
-                filetypes=[("分片", "*.m4s"), ("所有文件", "*.*")])
-            if not p:
-                return
-            p = Path(p)
-            audio = None
-            for a, b in AUDIO_PAIRS:
-                if a in p.name:
-                    cand = p.with_name(p.name.replace(a, b))
-                    if cand.exists():
-                        audio = cand
-                    break
-            if audio:
-                self.log_write(f"配对音频：{audio.name}")
-            else:
-                self.log_write("没找到配对音频，按单个文件处理")
-            self.add_paths([p], audio=audio)
+            paths = filedialog.askopenfilenames(
+                title="选择分片（可一次选中视频+音频，也可以只选视频）",
+                filetypes=FRAG_FILETYPES)
+            if paths:
+                self.add_fragments([Path(p) for p in paths])
+
+    def add_fragments_folder(self):
+        d = filedialog.askdirectory(title="选择装分片的文件夹（会收下整层）")
+        if not d:
+            return
+        files = [p for p in Path(d).iterdir()
+                 if p.is_file() and p.suffix.lower() in FRAG_EXT]
+        if not files:
+            self.log_write(f"[合并] {d} 里没有可用的分片文件", "bad")
+            return
+        self.log_write(f"扫描 {d}：{len(files)} 个文件")
+        self.add_fragments(sorted(files))
 
     def remove_sel(self):
         if self.busy:
@@ -641,22 +798,32 @@ class App:
         threading.Thread(target=self.prepare_item, args=(item,),
                          daemon=True).start()
 
+    def ensure_merged(self, item):
+        """需要合并的先合到 WORK 里，返回真正要转的文件。失败抛 RuntimeError。"""
+        audio = item.get("audio")
+        src = item["src"]
+        if not audio:
+            return src
+        key, _cid = media_key(src.name)
+        dst = WORK / f"{key}.mp4"
+        if dst.exists() and probe_streams(dst) == {"video", "audio"}:
+            item["merged"] = dst
+            self.root.after(0, self.log_write, f"复用已合并的 {dst.name}")
+            return dst
+        self.root.after(0, self.log_write,
+                        f"合并：{src.name} + {audio.name}")
+        ok, err = merge_pair(src, audio, dst, ffbin("ffmpeg"))
+        if not ok:
+            raise RuntimeError(err)
+        item["merged"] = dst
+        self.root.after(0, self.log_write, f"合并完成：{dst.name}"
+                        f"（{fmt_size(dst.stat().st_size)}）")
+        return dst
+
     def prepare_item(self, item):
-        """合并（如果需要）→ 定模板/帧率/封面 → 起转换线程。"""
+        """合并（需要时）→ 定模板/帧率/封面 → 起转换线程。"""
         try:
-            src = item["src"]
-            if item.get("audio"):
-                merged = src.with_name(src.stem.split("-")[0] + "_完整.mp4")
-                if not merged.exists():
-                    self.root.after(0, self.log_write, f"合并音视频 → {merged.name}")
-                    cmd = [ffbin("ffmpeg"), "-y", "-v", "error", "-i", str(src),
-                           "-i", str(item["audio"]), "-map", "0:v:0", "-map", "1:a:0",
-                           "-c", "copy", "-movflags", "+faststart", str(merged)]
-                    r = subprocess.run(cmd, capture_output=True, timeout=3600)
-                    if r.returncode or not merged.exists():
-                        raise RuntimeError("合并失败：" + r.stderr.decode(
-                            "utf-8", "replace")[-300:])
-                src = merged
+            src = self.ensure_merged(item)
             info = probe_info(src)
             fps = src_fps(info)
             follow = 29.5 <= fps <= 30.5
@@ -664,9 +831,10 @@ class App:
             thumb = self.pick_thumb(src)
             argv = self.build_argv(src, item["out"], tpl, follow, thumb)
             self.root.after(0, self.start_item, item, argv)
-        except Exception:
-            msg = traceback.format_exc()
-            self.root.after(0, self.log_write, "[异常]\n" + msg)
+        except Exception as e:
+            self.root.after(0, self.log_write,
+                            f"[合并/准备失败] {item['src'].name}：{e}", "bad")
+            self.root.after(0, self.log_write, traceback.format_exc(), "dim")
             self.root.after(0, self.item_done, item, 1)
 
     def pick_tpl(self, follow):
@@ -726,8 +894,19 @@ class App:
         self.launch(steps, argv=avs, scripts=scripts,
                     done=lambda code, it=item: self.item_done(it, code))
 
+    def drop_merged(self, item):
+        """合并产生的临时文件不在源目录留垃圾。"""
+        mp = item.pop("merged", None)
+        if not mp:
+            return
+        try:
+            Path(mp).unlink()
+        except OSError:
+            pass
+
     def item_done(self, item, code):
         CANCEL_FLAG.unlink(missing_ok=True)
+        self.drop_merged(item)
         ok = (code == 0) and not self.cancel_asked
         if self.cancel_asked:
             item["status"] = "已取消"
@@ -749,8 +928,18 @@ class App:
         self.bar.configure(value=self.qi / len(self.queue) * 100)
         self.next_item()
 
+    def clean_temp(self):
+        """缩略图候选帧、合并产物这类中间文件，跑完一律不留。"""
+        for pat in ("th-auto-*.png", "th-last.png"):
+            for f in WORK.glob(pat):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+
     def finish_queue(self, cancelled=False):
         self.busy = False
+        self.clean_temp()
         self.btn_cancel.pack_forget()
         self.btn_run.configure(state="normal")
         if cancelled:
@@ -938,6 +1127,39 @@ class App:
 
 
 
+def check_pairing(log=None):
+    """配对规则自检：纯逻辑 + 有真实样本时跑一遍真实配对。"""
+    cases = [("6599029_da3-1-30064.m4s", ("6599029_da3-1", "30064")),
+             ("6599029_da3-1-30232.m4s", ("6599029_da3-1", "30232")),
+             ("a-b-30080.mp4", ("a-b", "30080")),
+             ("plain.m4s", ("plain", ""))]
+    bad = [n for n, want in cases if media_key(n) != want]
+    ids = [("x-30280.m4s", "audio"), ("x-30064.m4s", "video"),
+           ("x-99999.m4s", "")]
+    badid = [n for n, want in ids if classify_by_id(n) != want]
+    notes = [f"media_key {len(cases) - len(bad)}/{len(cases)}",
+             f"codec-id {len(ids) - len(badid)}/{len(ids)}"]
+    found = None
+    for d in ("29", "28", "1", "2"):
+        folder = RES / d
+        if not folder.is_dir():
+            continue
+        entries, _w = pair_media(sorted(folder.glob("*.m4s")))
+        hit = next((e for e in entries if e["audio"]), None)
+        if hit:
+            found = hit
+            break
+    if found:
+        notes.append(f"实样本配对 OK（{found['src'].name} + {found['audio'].name}）")
+    else:
+        notes.append("无实样本，仅逻辑")
+    if bad or badid:
+        notes.append("失败：" + ",".join(bad + badid))
+        if log:
+            log("[自检] 配对规则失败：" + ",".join(bad + badid), "bad")
+    return "；".join(notes)
+
+
 def selftest(report=None):
     headless_modals()
     root = tk.Tk()
@@ -953,10 +1175,12 @@ def selftest(report=None):
         except Exception:
             extra = " / copy 加载失败"
         app.add_paths([Path(__file__)])          # 队列能进条目
+        pair_note = check_pairing(app.log_write)
         text = (f"UI OK：顶层子控件 {n} 个、队列 {len(app.items)} 条 | "
                 f"画质 {app.quality()[0]} | 校验 {app.var_verify.get()} | "
                 f"工具: {'+'.join(have) or '无'}"
-                + (f"（缺 {'+'.join(miss)}）" if miss else "") + extra)
+                + (f"（缺 {'+'.join(miss)}）" if miss else "") + extra
+                + " | 配对自检: " + pair_note)
         if report:
             Path(report).write_text(text + "\n", encoding="utf-8")
         print(text)
@@ -980,9 +1204,15 @@ AUTO_TIMEOUT = 3600
 
 
 def auto_smoke():
-    """端到端冒烟：走真实队列把「① 转换 + ② 门禁」跑完，结果写进 --report。"""
+    """端到端冒烟：走真实队列把「① 转换 + ② 门禁」跑完，结果写进 --report。
+
+    --auto <源> [--auto2 <第二个源>]           普通视频
+    --auto-merge <视频分片> [--auto-audio <音频分片>]  合并流程
+    """
     a = sys.argv
-    src = a[a.index("--auto") + 1]
+    merge = "--auto-merge" in a
+    src = a[a.index("--auto-merge") + 1] if merge else a[a.index("--auto") + 1]
+    audio = a[a.index("--auto-audio") + 1] if "--auto-audio" in a else ""
     src2 = a[a.index("--auto2") + 1] if "--auto2" in a else ""
     outdir = a[a.index("--outdir") + 1] if "--outdir" in a else str(Path(src).parent)
     name = a[a.index("--outname") + 1] if "--outname" in a else "DSC_4700.MOV"
@@ -999,9 +1229,17 @@ def auto_smoke():
     except Exception:
         pass
     app.seq = int(Path(name).stem.split("_")[1]) - 1 if "_" in name else 0
-    app.add_paths([Path(src).resolve()])
-    app.items[-1]["out"] = name
-    app.tv.set(app.items[-1]["iid"], "out", name)
+    if merge:
+        app.set_mode("merge")
+        frags = [Path(src).resolve()]
+        if audio:
+            frags.append(Path(audio).resolve())
+        app.add_fragments(frags)
+    else:
+        app.add_paths([Path(src).resolve()])
+    if app.items:
+        app.items[-1]["out"] = name
+        app.tv.set(app.items[-1]["iid"], "out", name)
     if src2:
         app.seq = int(Path(name).stem.split("_")[1])
         app.add_paths([Path(src2).resolve()])
@@ -1013,7 +1251,10 @@ def auto_smoke():
         lines = [
             f"结果       : {'成功' if success else '失败'}",
             f"用时       : {time.time() - t0:.0f}s",
-            f"输入       : {src}" + (f" + {src2}" if src2 else ""),
+            f"输入       : {src}" + (f" + {audio}" if audio else "")
+            + (f" + {src2}" if src2 else "")
+            + ("  （合并流程）" if merge else ""),
+            f"配对标签   : " + (app.items[0]["label"] if app.items else "-"),
             f"输出目录   : {outdir}",
             f"输出       : {', '.join(done)}",
             "输出存在   : " + ", ".join(
@@ -1042,6 +1283,10 @@ def auto_smoke():
         print("\n".join(lines))
 
     def go():
+        if not app.items:
+            write_report(False)
+            root.destroy()
+            return
         app.run_queue()
 
     def watch():
@@ -1052,7 +1297,8 @@ def auto_smoke():
                 return
             root.after(500, watch)
             return
-        state["ok"] = app.fail == 0 and (app.gate_ok or not app.var_verify.get())
+        state["ok"] = (app.fail == 0 and app.items
+                       and (app.gate_ok or not app.var_verify.get()))
         write_report(state["ok"])
         root.destroy()
 
@@ -1071,7 +1317,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--auto" in sys.argv:
+    if "--auto" in sys.argv or "--auto-merge" in sys.argv:
         auto_smoke()
     elif "--selftest" in sys.argv:
         selftest(sys.argv[sys.argv.index("--report") + 1]
